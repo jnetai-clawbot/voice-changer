@@ -2,10 +2,12 @@ package com.jnet.voicechanger;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -15,6 +17,10 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.ContactsContract;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,6 +28,7 @@ import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
@@ -53,6 +60,9 @@ public class MainActivity extends Activity {
     static final int REQ_MIC = 1001;
     static final int REQ_CALL = 1002;
     static final int REQ_PROJ = 1003;
+    static final int REQ_CONTACTS = 1004;
+    static final int REQ_SIM_CALL = 1005;
+    static final int REQ_CONTACT_PICK = 1006;
 
     static final int BG = 0xFF0F1115;
     static final int CARD = 0xFF1B1F27;
@@ -71,6 +81,7 @@ public class MainActivity extends Activity {
     int tab = 0;
 
     AudioEngine engine;
+    SipClient sip;
     MediaProjection projection;
     MediaPlayer player;
     Uri playingUri;
@@ -79,11 +90,24 @@ public class MainActivity extends Activity {
     Button startButton;
     Button recButton;
 
-    String dial = "";
-    TextView dialText;
+    EditText dialEdit;
+    TextView dialerStatus;
+    TextView sipStatus;
+    Button callButton;
+    TextView redialStatus;
 
+    String dial = "";
     boolean pendingStartMic;
     boolean pendingStartCapture;
+    boolean pendingSimCall;
+    boolean pendingSipCall;
+    boolean pendingPickContact;
+
+    boolean redialActive;
+    int redialAttempts;
+    int redialMax;
+    int redialInterval;
+    Runnable redialRunnable;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -118,6 +142,26 @@ public class MainActivity extends Activity {
             }
         });
 
+        sip = new SipClient(this, new SipClient.Listener() {
+            @Override
+            public void onStatus(String msg) {
+                if (sipStatus != null) sipStatus.setText(msg);
+            }
+
+            @Override
+            public void onRegistered(boolean ok) {
+                if (sipStatus != null) sipStatus.setText(ok ? "SIP registered" : "SIP not registered");
+            }
+
+            @Override
+            public void onCallState(String state) {
+                if (sipStatus != null) sipStatus.setText("SIP: " + state);
+                if (dialerStatus != null && sip.inCall()) dialerStatus.setText("SIP call: " + state);
+                if (callButton != null) callButton.setText(sip.inCall() ? "Hang up" : "Call");
+            }
+        });
+        configureSipFromPrefs();
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
@@ -148,7 +192,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         try {
+            cancelAutoRedial();
+        } catch (Throwable ignored) {
+        }
+        try {
             if (engine != null) engine.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (sip != null) sip.stop();
         } catch (Throwable ignored) {
         }
         stopPlayback();
@@ -222,7 +274,11 @@ public class MainActivity extends Activity {
         statusText = null;
         startButton = null;
         recButton = null;
-        dialText = null;
+        dialEdit = null;
+        dialerStatus = null;
+        sipStatus = null;
+        callButton = null;
+        redialStatus = null;
         content.removeAllViews();
         View v;
         if (index == 1) v = buildClipsTab();
@@ -230,6 +286,7 @@ public class MainActivity extends Activity {
         else v = buildLiveTab();
         content.addView(v, new FrameLayout.LayoutParams(MATCH, MATCH));
         if (index == 0) updateLiveButtons();
+        if (index == 2 && sip.inCall() && callButton != null) callButton.setText("Hang up");
     }
 
     private void toast(String s) {
@@ -240,13 +297,14 @@ public class MainActivity extends Activity {
 
     private void applyDspConfig() {
         if (!VoiceDsp.available()) return;
+        boolean on = prefs.getBoolean("vc_on", true);
         int vi = prefs.getInt("voice", DEFAULT_VOICE_INDEX);
         vi = Math.max(0, Math.min(VOICE_IDS.length - 1, vi));
         int effect = prefs.getInt("effect", 0);
         int strength = prefs.getInt("strength", 100);
         int output = prefs.getInt("output", 100);
         int amount = prefs.getInt("amount", 40);
-        VoiceDsp.configure(VOICE_IDS[vi], effect, strength, output, amount);
+        VoiceDsp.configure(on ? VOICE_IDS[vi] : 0, effect, strength, output, amount);
     }
 
     // ---------------------------------------------------------------- Live tab
@@ -257,6 +315,17 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), dp(4), dp(14), dp(24));
         sv.addView(col, new ScrollView.LayoutParams(MATCH, WRAP));
+
+        CheckBox vcOn = new CheckBox(this);
+        vcOn.setText("Voice changer ON");
+        vcOn.setTextColor(TXT);
+        vcOn.setTextSize(15);
+        vcOn.setChecked(prefs.getBoolean("vc_on", true));
+        vcOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("vc_on", isChecked).apply();
+            applyDspConfig();
+        });
+        col.addView(vcOn);
 
         col.addView(section("VOICE"));
         Spinner voiceSpin = new Spinner(this);
@@ -585,6 +654,34 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- Dialer tab
 
+    private EditText editField(String key, String def, String hint, int inputType) {
+        EditText e = new EditText(this);
+        e.setText(prefs.getString(key, def));
+        e.setHint(hint);
+        e.setTextColor(TXT);
+        e.setHintTextColor(MUTED);
+        e.setTextSize(14);
+        e.setInputType(inputType);
+        e.setSingleLine(true);
+        e.setBackgroundColor(CARD);
+        e.setPadding(dp(10), dp(8), dp(10), dp(8));
+        e.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                prefs.edit().putString(key, s.toString()).apply();
+            }
+        });
+        return e;
+    }
+
     private View buildDialerTab() {
         ScrollView sv = new ScrollView(this);
         LinearLayout col = new LinearLayout(this);
@@ -593,10 +690,59 @@ public class MainActivity extends Activity {
         sv.addView(col, new ScrollView.LayoutParams(MATCH, WRAP));
 
         col.addView(section("DIALER"));
-        dialText = text(dial.isEmpty() ? "Enter number" : dial, TXT, 28, Typeface.BOLD);
-        dialText.setGravity(Gravity.CENTER);
-        dialText.setPadding(0, dp(12), 0, dp(12));
-        col.addView(dialText, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        Spinner channelSpin = new Spinner(this);
+        String[] channels = {"SIM call", "WhatsApp", "Telegram", "SIP call"};
+        ArrayAdapter<String> cAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, channels);
+        cAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        channelSpin.setAdapter(cAdapter);
+        int ci = prefs.getInt("dial_channel", 0);
+        channelSpin.setSelection(Math.max(0, Math.min(channels.length - 1, ci)));
+        channelSpin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                prefs.edit().putInt("dial_channel", position).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        col.addView(channelSpin, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        LinearLayout numberRow = new LinearLayout(this);
+        numberRow.setOrientation(LinearLayout.HORIZONTAL);
+        dialEdit = new EditText(this);
+        dialEdit.setText(dial);
+        dialEdit.setHint("Number or @telegram username");
+        dialEdit.setTextColor(TXT);
+        dialEdit.setHintTextColor(MUTED);
+        dialEdit.setTextSize(20);
+        dialEdit.setSingleLine(true);
+        dialEdit.setInputType(InputType.TYPE_CLASS_TEXT);
+        dialEdit.setBackgroundColor(CARD);
+        dialEdit.setPadding(dp(10), dp(10), dp(10), dp(10));
+        dialEdit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                dial = s.toString();
+            }
+        });
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        ep.setMargins(0, 0, dp(6), 0);
+        numberRow.addView(dialEdit, ep);
+        Button contactsBtn = smallButton("Contacts");
+        contactsBtn.setOnClickListener(v -> pickContact());
+        numberRow.addView(contactsBtn, new LinearLayout.LayoutParams(WRAP, dp(48)));
+        col.addView(numberRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
@@ -605,76 +751,392 @@ public class MainActivity extends Activity {
             Button b = button(k, 0xFF232A36);
             b.setTextSize(22);
             b.setOnClickListener(v -> {
-                if (dial.length() < 24) {
+                if (dial.length() < 40) {
                     dial += k;
-                    updateDial();
+                    if (dialEdit != null) {
+                        dialEdit.setText(dial);
+                        dialEdit.setSelection(dial.length());
+                    }
                 }
             });
             GridLayout.LayoutParams gp = new GridLayout.LayoutParams();
             gp.width = 0;
-            gp.height = dp(54);
+            gp.height = dp(50);
             gp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1, 1f);
             gp.setMargins(dp(3), dp(3), dp(3), dp(3));
             grid.addView(b, gp);
         }
         col.addView(grid, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        // row: Del / Clear / Stop redial
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         Button delBtn = button("Del", 0xFF232A36);
         delBtn.setOnClickListener(v -> {
             if (!dial.isEmpty()) {
                 dial = dial.substring(0, dial.length() - 1);
-                updateDial();
+                if (dialEdit != null) {
+                    dialEdit.setText(dial);
+                    dialEdit.setSelection(dial.length());
+                }
             }
         });
-        Button callBtn = button("Call", GREEN);
-        callBtn.setOnClickListener(v -> onCallPressed());
         Button clearBtn = button("Clear", 0xFF232A36);
         clearBtn.setOnClickListener(v -> {
             dial = "";
-            updateDial();
+            if (dialEdit != null) dialEdit.setText("");
         });
-        LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(0, dp(50), 1f);
-        a.setMargins(dp(3), dp(8), dp(3), 0);
-        actions.addView(delBtn, a);
-        LinearLayout.LayoutParams c2 = new LinearLayout.LayoutParams(0, dp(50), 1.4f);
-        c2.setMargins(dp(3), dp(8), dp(3), 0);
-        actions.addView(callBtn, c2);
-        LinearLayout.LayoutParams c3 = new LinearLayout.LayoutParams(0, dp(50), 1f);
-        c3.setMargins(dp(3), dp(8), dp(3), 0);
-        actions.addView(clearBtn, c3);
+        Button stopRedialBtn = button("Stop redial", 0xFF232A36);
+        stopRedialBtn.setOnClickListener(v -> {
+            cancelAutoRedial();
+            toast("Auto redial stopped");
+        });
+        LinearLayout.LayoutParams a1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        a1.setMargins(dp(3), dp(8), dp(3), 0);
+        LinearLayout.LayoutParams a2 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        a2.setMargins(dp(3), dp(8), dp(3), 0);
+        LinearLayout.LayoutParams a3 = new LinearLayout.LayoutParams(0, dp(46), 1.4f);
+        a3.setMargins(dp(3), dp(8), dp(3), 0);
+        actions.addView(delBtn, a1);
+        actions.addView(clearBtn, a2);
+        actions.addView(stopRedialBtn, a3);
         col.addView(actions);
 
-        TextView note = text("Calls are placed with the normal phone app. Android does not let apps change the microphone audio of a cellular call, so live voice changing applies to the Live monitor, recorded clips and captured device audio (and Zello/PTT style apps when captured).", MUTED, 12, 0);
+        // row: Call / Redial
+        LinearLayout callRow = new LinearLayout(this);
+        callRow.setOrientation(LinearLayout.HORIZONTAL);
+        callButton = button("Call", GREEN);
+        callButton.setOnClickListener(v -> {
+            int channel = prefs.getInt("dial_channel", 0);
+            if (channel == 3 && sip.inCall()) {
+                sip.hangup();
+                cancelAutoRedial();
+                return;
+            }
+            startDialWithAutoRedial();
+        });
+        Button redialBtn = button("Redial", 0xFF232A36);
+        redialBtn.setOnClickListener(v -> redial());
+        LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(0, dp(52), 1.5f);
+        c1.setMargins(dp(3), dp(8), dp(3), 0);
+        LinearLayout.LayoutParams c2 = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        c2.setMargins(dp(3), dp(8), dp(3), 0);
+        callRow.addView(callButton, c1);
+        callRow.addView(redialBtn, c2);
+        col.addView(callRow);
+
+        dialerStatus = text("", MUTED, 12, 0);
+        dialerStatus.setPadding(0, dp(8), 0, 0);
+        col.addView(dialerStatus);
+
+        // Auto redial
+        col.addView(section("AUTO REDIAL"));
+        CheckBox autoRedial = new CheckBox(this);
+        autoRedial.setText("Auto redial (enable)");
+        autoRedial.setTextColor(TXT);
+        autoRedial.setTextSize(14);
+        autoRedial.setChecked(prefs.getBoolean("auto_redial", false));
+        autoRedial.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("auto_redial", isChecked).apply();
+            if (!isChecked) cancelAutoRedial();
+        });
+        col.addView(autoRedial);
+
+        LinearLayout redialSettings = new LinearLayout(this);
+        redialSettings.setOrientation(LinearLayout.HORIZONTAL);
+        EditText intervalEdit = editField("redial_interval", "15", "Interval (s)", InputType.TYPE_CLASS_NUMBER);
+        EditText maxEdit = editField("redial_max", "5", "Max tries", InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        r1.setMargins(0, 0, dp(6), 0);
+        redialSettings.addView(intervalEdit, r1);
+        redialSettings.addView(maxEdit, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        col.addView(redialSettings, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        redialStatus = text("", MUTED, 12, 0);
+        redialStatus.setPadding(0, dp(4), 0, 0);
+        col.addView(redialStatus);
+
+        CheckBox autoDialPick = new CheckBox(this);
+        autoDialPick.setText("Auto dial after picking a contact");
+        autoDialPick.setTextColor(TXT);
+        autoDialPick.setTextSize(14);
+        autoDialPick.setChecked(prefs.getBoolean("auto_dial_pick", false));
+        autoDialPick.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("auto_dial_pick", isChecked).apply());
+        col.addView(autoDialPick);
+
+        // SIP settings
+        col.addView(section("SIP VOIP SETUP"));
+        EditText sipUser = editField("sip_user", "", "SIP username", InputType.TYPE_CLASS_TEXT);
+        EditText sipPass = editField("sip_pass", "", "SIP password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText sipServer = editField("sip_domain", "", "Server (sip.example.com)", InputType.TYPE_CLASS_TEXT);
+        EditText sipPort = editField("sip_port", "5060", "Port", InputType.TYPE_CLASS_NUMBER);
+        Button sipSave = button("Save & Register", ACCENT);
+        sipSave.setOnClickListener(v -> {
+            saveSipPrefs(sipUser, sipPass, sipServer, sipPort);
+            configureSipFromPrefs();
+            sip.register();
+        });
+        col.addView(sipUser, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipPass, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipServer, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipPort, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipSave, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        sipStatus = text(sip.isRegistered() ? "SIP registered" : "SIP not registered", MUTED, 12, 0);
+        sipStatus.setPadding(0, dp(6), 0, 0);
+        col.addView(sipStatus);
+
+        TextView note = text("WhatsApp and Telegram expose no public API to start a voice call, so those options open the chat for the number/username (tap the call button there). SIM calls use the normal phone audio; SIP calls send the changed voice through the voice changer. Android blocks apps from altering cellular call audio without root.", MUTED, 12, 0);
         note.setPadding(0, dp(14), 0, 0);
         col.addView(note);
+
+        updateRedialStatus();
         return sv;
     }
 
-    private void updateDial() {
-        if (dialText != null) dialText.setText(dial.isEmpty() ? "Enter number" : dial);
+    private void updateRedialStatus() {
+        if (redialStatus == null) return;
+        if (redialActive) {
+            redialStatus.setText("Auto redial: " + redialAttempts + "/" + redialMax + " every " + redialInterval + "s");
+        } else {
+            redialStatus.setText("");
+        }
     }
 
-    private void onCallPressed() {
+    private void saveSipPrefs(EditText user, EditText pass, EditText server, EditText port) {
+        int p = 5060;
+        try {
+            p = Integer.parseInt(port.getText().toString().trim());
+        } catch (Throwable ignored) {
+        }
+        prefs.edit()
+                .putString("sip_user", user.getText().toString().trim())
+                .putString("sip_pass", pass.getText().toString())
+                .putString("sip_domain", server.getText().toString().trim())
+                .putInt("sip_port", p > 0 ? p : 5060)
+                .apply();
+    }
+
+    private void configureSipFromPrefs() {
+        if (sip == null) return;
+        sip.configure(
+                prefs.getString("sip_user", ""),
+                prefs.getString("sip_pass", ""),
+                prefs.getString("sip_domain", ""),
+                prefs.getInt("sip_port", 5060));
+    }
+
+    private void pickContact() {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            pendingPickContact = true;
+            requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, REQ_CONTACTS);
+            return;
+        }
+        launchContactPicker();
+    }
+
+    private void launchContactPicker() {
+        try {
+            Intent i = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
+            startActivityForResult(i, REQ_CONTACT_PICK);
+        } catch (Throwable t) {
+            toast("Contacts unavailable: " + t.getMessage());
+        }
+    }
+
+    private void startDialWithAutoRedial() {
+        if (dialEdit != null) dial = dialEdit.getText().toString().trim();
         if (dial.isEmpty()) {
             toast("Enter a number");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CALL_PHONE}, REQ_CALL);
-            return;
-        }
-        placeCall();
+        dialNow();
+        startAutoRedial();
     }
 
-    private void placeCall() {
+    private void dialNow() {
+        if (dialEdit != null) dial = dialEdit.getText().toString().trim();
+        if (dial.isEmpty()) {
+            toast("Enter a number");
+            return;
+        }
+        int channel = prefs.getInt("dial_channel", 0);
+        prefs.edit().putString("dial_last", dial).putInt("dial_last_channel", channel).apply();
+        if (dialerStatus != null) dialerStatus.setText("");
+        switch (channel) {
+            case 1:
+                whatsAppDial(dial);
+                break;
+            case 2:
+                telegramDial(dial);
+                break;
+            case 3:
+                sipDial(dial);
+                break;
+            default:
+                simCall(dial);
+                break;
+        }
+    }
+
+    private void redial() {
+        String last = prefs.getString("dial_last", "");
+        if (last == null || last.isEmpty()) {
+            toast("Nothing to redial");
+            return;
+        }
+        int lastCh = prefs.getInt("dial_last_channel", 0);
+        prefs.edit().putInt("dial_channel", lastCh).apply();
+        dial = last;
+        if (dialEdit != null) dialEdit.setText(last);
+        if (sip.inCall()) {
+            toast("Hang up the SIP call first");
+            return;
+        }
+        startDialWithAutoRedial();
+        if (tab == 2) showTab(2);
+    }
+
+    private void startAutoRedial() {
+        cancelAutoRedial();
+        if (!prefs.getBoolean("auto_redial", false)) return;
+        int interval;
+        int max;
         try {
-            Intent i = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + dial));
+            interval = Integer.parseInt(prefs.getString("redial_interval", "15"));
+        } catch (Throwable t) {
+            interval = 15;
+        }
+        try {
+            max = Integer.parseInt(prefs.getString("redial_max", "5"));
+        } catch (Throwable t) {
+            max = 5;
+        }
+        interval = Math.max(3, interval);
+        max = Math.max(2, max);
+        redialAttempts = 1;
+        redialMax = max;
+        redialInterval = interval;
+        redialActive = true;
+        updateRedialStatus();
+        redialRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!redialActive) return;
+                if (!prefs.getBoolean("auto_redial", false)) {
+                    cancelAutoRedial();
+                    return;
+                }
+                redialAttempts++;
+                dialNow();
+                if (redialAttempts >= redialMax) {
+                    cancelAutoRedial();
+                    if (redialStatus != null) redialStatus.setText("Auto redial finished (" + redialAttempts + " attempts)");
+                } else {
+                    updateRedialStatus();
+                    mainHandler.postDelayed(this, redialInterval * 1000L);
+                }
+            }
+        };
+        mainHandler.postDelayed(redialRunnable, redialInterval * 1000L);
+    }
+
+    private void cancelAutoRedial() {
+        redialActive = false;
+        if (redialRunnable != null) mainHandler.removeCallbacks(redialRunnable);
+        redialRunnable = null;
+        if (redialStatus != null) redialStatus.setText("");
+    }
+
+    // ---------------------------------------------------------------- channel actions
+
+    private void simCall(String number) {
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            pendingSimCall = true;
+            requestPermissions(new String[]{Manifest.permission.CALL_PHONE}, REQ_SIM_CALL);
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null));
             startActivity(i);
         } catch (Throwable t) {
             toast("Call failed: " + t.getMessage());
         }
+    }
+
+    private void whatsAppDial(String raw) {
+        String digits = digitsOnly(raw);
+        if (digits.isEmpty()) {
+            toast("Enter a phone number for WhatsApp");
+            return;
+        }
+        Uri uri = Uri.parse("https://wa.me/" + digits);
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, uri);
+            i.setPackage("com.whatsapp");
+            startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            } catch (Throwable t) {
+                toast("WhatsApp is not installed");
+            }
+        } catch (Throwable t) {
+            toast("WhatsApp failed: " + t.getMessage());
+        }
+    }
+
+    private void telegramDial(String raw) {
+        String v = raw == null ? "" : raw.trim();
+        if (v.isEmpty()) {
+            toast("Enter @username or phone");
+            return;
+        }
+        Uri uri;
+        if (v.startsWith("@") || v.matches(".*[A-Za-z_].*")) {
+            String u = v.startsWith("@") ? v.substring(1) : v;
+            uri = Uri.parse("tg://resolve?domain=" + Uri.encode(u));
+        } else {
+            String digits = digitsOnly(v);
+            if (digits.isEmpty()) {
+                toast("Enter @username or phone");
+                return;
+            }
+            uri = Uri.parse("tg://resolve?phone=" + digits);
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (ActivityNotFoundException e) {
+            toast("Telegram is not installed");
+        } catch (Throwable t) {
+            toast("Telegram failed: " + t.getMessage());
+        }
+    }
+
+    private void sipDial(String target) {
+        if (sip.inCall()) {
+            sip.hangup();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingSipCall = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        configureSipFromPrefs();
+        sip.makeCall(target);
+    }
+
+    private static String digitsOnly(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') sb.append(c);
+        }
+        // drop a leading 0 the way international links expect country codes instead
+        String d = sb.toString();
+        while (d.startsWith("0")) d = d.substring(1);
+        return d;
     }
 
     // ---------------------------------------------------------------- permissions
@@ -687,15 +1149,30 @@ public class MainActivity extends Activity {
                 if (pendingStartMic) {
                     pendingStartMic = false;
                     startEngine(AudioEngine.SOURCE_MIC);
+                } else if (pendingSipCall) {
+                    pendingSipCall = false;
+                    sipDial(dial);
                 }
             } else {
                 toast("Microphone permission is required");
             }
-        } else if (requestCode == REQ_CALL) {
+        } else if (requestCode == REQ_SIM_CALL) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                placeCall();
+                if (pendingSimCall) {
+                    pendingSimCall = false;
+                    simCall(dial);
+                }
             } else {
                 toast("Phone permission is required to place calls");
+            }
+        } else if (requestCode == REQ_CONTACTS) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (pendingPickContact) {
+                    pendingPickContact = false;
+                    launchContactPicker();
+                }
+            } else {
+                toast("Contacts permission is required");
             }
         }
     }
@@ -728,6 +1205,35 @@ public class MainActivity extends Activity {
             } else {
                 pendingStartCapture = false;
                 toast("Screen capture permission denied");
+            }
+        } else if (requestCode == REQ_CONTACT_PICK) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(data.getData(),
+                            new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER}, null, null, null);
+                    if (c != null && c.moveToFirst()) {
+                        String num = c.getString(0);
+                        if (num != null) {
+                            dial = num.replaceAll("[\\s\\-()]", "");
+                            if (dialEdit != null) dialEdit.setText(dial);
+                            if (prefs.getBoolean("auto_dial_pick", false)) {
+                                startDialWithAutoRedial();
+                            } else if (dialerStatus != null) {
+                                dialerStatus.setText("Picked " + dial);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    toast("Contact read failed: " + t.getMessage());
+                } finally {
+                    if (c != null) {
+                        try {
+                            c.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
             }
         }
     }
