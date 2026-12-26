@@ -1,0 +1,88 @@
+name: Build Voice Changer APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android build tools
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(dirname "$(find "$SDK" -name sdkmanager -type f | head -1)")"
+          BT="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$BT" ] || [ ! -x "$BT/apksigner" ] || [ ! -x "$BT/aapt2" ] || [ ! -x "$BT/d8" ]; then
+            yes | "$SDKMGR/sdkmanager" --sdk_root="$SDK" "build-tools;34.0.0" >/dev/null
+            BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+          fi
+          PLAT="$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$PLAT" ] || [ ! -f "$PLAT/android.jar" ]; then
+            yes | "$SDKMGR/sdkmanager" --sdk_root="$SDK" "platforms;android-34" >/dev/null
+            PLAT="$SDK/platforms/android-34"
+          fi
+          echo "BUILD_TOOLS=$BT" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$PLAT/android.jar" >> "$GITHUB_ENV"
+          "$BT/apksigner" --version
+          ls "$BT"/aapt2 "$BT"/d8 "$BT"/zipalign
+
+      - name: Compile and package
+        run: |
+          set -euo pipefail
+          rm -rf build && mkdir -p build/classes build/dex
+          "$BUILD_TOOLS/aapt2" compile --dir res -o build/res.zip
+          "$BUILD_TOOLS/aapt2" link -o build/app-nocode.apk -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip
+          javac -source 1.8 -target 1.8 -Xlint:-options -bootclasspath "$ANDROID_JAR" -classpath "$ANDROID_JAR" -d build/classes $(find src -name '*.java')
+          "$BUILD_TOOLS/d8" --release --min-api 29 --lib "$ANDROID_JAR" --output build/dex $(find build/classes -name '*.class')
+          cp build/app-nocode.apk build/app-coded.apk
+          (cd build/dex && zip -q ../app-coded.apk classes.dex)
+          java -Xmx2g -jar tools/apktool.jar d -f -p framework -o build/work build/app-coded.apk
+          mkdir -p build/work/smali/com/zellolab/research
+          cp dsp/smali/com/zellolab/research/*.smali build/work/smali/com/zellolab/research/
+          java -Xmx2g -jar tools/apktool.jar b build/work -p framework -o build/unsigned.apk
+          ls -lh build/unsigned.apk
+
+      - name: Align and sign APK
+        env:
+          KS_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          test -n "$KS_BASE64"
+          echo "$KS_BASE64" | base64 -d > release.keystore
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KEY_PASS \
+            --out voice-changer.apk \
+            build/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs voice-changer.apk
+          ls -lh voice-changer.apk
+          sha256sum voice-changer.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-changer
+          path: voice-changer.apk
+          if-no-files-found: error
