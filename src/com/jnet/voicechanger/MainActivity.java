@@ -2,6 +2,7 @@ package com.jnet.voicechanger;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -9,15 +10,21 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.ContactsContract;
+import android.telephony.PhoneStateListener;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -58,14 +65,15 @@ public class MainActivity extends Activity {
     static final int DEFAULT_VOICE_INDEX = 4; // Anonymous
 
     static final int REQ_MIC = 1001;
-    static final int REQ_CALL = 1002;
     static final int REQ_PROJ = 1003;
     static final int REQ_CONTACTS = 1004;
     static final int REQ_SIM_CALL = 1005;
     static final int REQ_CONTACT_PICK = 1006;
+    static final int REQ_PHONE_STATE = 1007;
 
     static final int BG = 0xFF0F1115;
     static final int CARD = 0xFF1B1F27;
+    static final int CARD_HI = 0xFF232A36;
     static final int ACCENT = 0xFF4F8CFF;
     static final int GREEN = 0xFF2E8B57;
     static final int TXT = 0xFFE8EAF0;
@@ -77,7 +85,7 @@ public class MainActivity extends Activity {
 
     SharedPreferences prefs;
     FrameLayout content;
-    TextView tabLive, tabClips, tabDialer;
+    TextView tabLive, tabClips, tabDialer, tabSettings;
     int tab = 0;
 
     AudioEngine engine;
@@ -85,6 +93,8 @@ public class MainActivity extends Activity {
     MediaProjection projection;
     MediaPlayer player;
     Uri playingUri;
+    boolean speakerChanged;
+    boolean prevSpeakerOn;
 
     TextView statusText;
     Button startButton;
@@ -109,6 +119,11 @@ public class MainActivity extends Activity {
     int redialInterval;
     Runnable redialRunnable;
 
+    TelephonyManager telephony;
+    Object callCallback;
+    boolean callListenerOn;
+    int callState = TelephonyManager.CALL_STATE_IDLE;
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
@@ -127,10 +142,10 @@ public class MainActivity extends Activity {
             @Override
             public void onClipSaved(Uri uri, String name) {
                 List<String[]> clips = loadClips();
-                clips.add(0, new String[]{uri.toString(), name});
+                clips.add(0, new String[]{uri.toString(), name, ""});
                 saveClips(clips);
                 Toast.makeText(MainActivity.this, "Clip saved: " + name, Toast.LENGTH_SHORT).show();
-                if (tab == 1) showTab(1);
+                if (tab == 1 || tab == 2) showTab(tab);
                 updateLiveButtons();
             }
 
@@ -161,14 +176,25 @@ public class MainActivity extends Activity {
             }
         });
         configureSipFromPrefs();
+        telephony = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+        registerCallListener();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(10), dp(10), dp(6));
         TextView title = text("Voice Changer", TXT, 20, Typeface.BOLD);
-        title.setPadding(dp(16), dp(12), dp(16), dp(8));
-        root.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+        header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        Button gear = button("⚙ Settings", CARD_HI);
+        gear.setTextSize(12);
+        gear.setOnClickListener(v -> showTab(3));
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(WRAP, dp(38));
+        header.addView(gear, gp);
+        root.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(MATCH, 0, 1f));
@@ -176,12 +202,14 @@ public class MainActivity extends Activity {
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(CARD);
-        tabLive = navButton("Live");
-        tabClips = navButton("Clips");
-        tabDialer = navButton("Dialer");
+        tabLive = navButton("Live", 0);
+        tabClips = navButton("Clips", 1);
+        tabDialer = navButton("Dialer", 2);
+        tabSettings = navButton("Settings", 3);
         nav.addView(tabLive, new LinearLayout.LayoutParams(0, dp(52), 1f));
         nav.addView(tabClips, new LinearLayout.LayoutParams(0, dp(52), 1f));
         nav.addView(tabDialer, new LinearLayout.LayoutParams(0, dp(52), 1f));
+        nav.addView(tabSettings, new LinearLayout.LayoutParams(0, dp(52), 1f));
         root.addView(nav, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         setContentView(root);
@@ -193,6 +221,10 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         try {
             cancelAutoRedial();
+        } catch (Throwable ignored) {
+        }
+        try {
+            unregisterCallListener();
         } catch (Throwable ignored) {
         }
         try {
@@ -211,6 +243,13 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return Math.round(getResources().getDisplayMetrics().density * v);
+    }
+
+    private GradientDrawable roundBg(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
     }
 
     private TextView text(String s, int color, float sp, int style) {
@@ -234,8 +273,9 @@ public class MainActivity extends Activity {
         b.setTextColor(0xFFFFFFFF);
         b.setTextSize(15);
         b.setAllCaps(false);
-        b.setBackgroundColor(color);
+        b.setBackground(roundBg(color, 10));
         b.setPadding(dp(12), 0, dp(12), 0);
+        b.setStateListAnimator(null);
         return b;
     }
 
@@ -245,24 +285,21 @@ public class MainActivity extends Activity {
         b.setTextColor(TXT);
         b.setTextSize(12);
         b.setAllCaps(false);
-        b.setBackgroundColor(0xFF2A303C);
+        b.setBackground(roundBg(CARD_HI, 8));
         b.setPadding(dp(8), 0, dp(8), 0);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WRAP, dp(38));
         p.setMargins(0, 0, dp(6), 0);
         b.setLayoutParams(p);
         b.setMinimumWidth(0);
         b.setMinWidth(0);
+        b.setStateListAnimator(null);
         return b;
     }
 
-    private TextView navButton(String label) {
-        TextView t = text(label, MUTED, 14, Typeface.BOLD);
+    private TextView navButton(String label, int index) {
+        TextView t = text(label, MUTED, 13, Typeface.BOLD);
         t.setGravity(Gravity.CENTER);
-        t.setOnClickListener(v -> {
-            if (label.equals("Live")) showTab(0);
-            else if (label.equals("Clips")) showTab(1);
-            else showTab(2);
-        });
+        t.setOnClickListener(v -> showTab(index));
         return t;
     }
 
@@ -271,6 +308,7 @@ public class MainActivity extends Activity {
         tabLive.setTextColor(index == 0 ? TXT : MUTED);
         tabClips.setTextColor(index == 1 ? TXT : MUTED);
         tabDialer.setTextColor(index == 2 ? TXT : MUTED);
+        tabSettings.setTextColor(index == 3 ? TXT : MUTED);
         statusText = null;
         startButton = null;
         recButton = null;
@@ -283,10 +321,15 @@ public class MainActivity extends Activity {
         View v;
         if (index == 1) v = buildClipsTab();
         else if (index == 2) v = buildDialerTab();
+        else if (index == 3) v = buildSettingsTab();
         else v = buildLiveTab();
         content.addView(v, new FrameLayout.LayoutParams(MATCH, MATCH));
         if (index == 0) updateLiveButtons();
         if (index == 2 && sip.inCall() && callButton != null) callButton.setText("Hang up");
+    }
+
+    private void refreshTab() {
+        showTab(tab);
     }
 
     private void toast(String s) {
@@ -413,7 +456,7 @@ public class MainActivity extends Activity {
                 startFromUi();
             }
         });
-        recButton = button("Record clip", 0xFF2A303C);
+        recButton = button("Record clip", CARD_HI);
         recButton.setOnClickListener(v -> {
             if (!engine.isRunning()) return;
             if (engine.isRecording()) engine.stopClipRecording();
@@ -508,7 +551,7 @@ public class MainActivity extends Activity {
         if (recButton != null) {
             recButton.setEnabled(engine.isRunning());
             recButton.setText(engine.isRecording() ? "Stop & save clip" : "Record clip");
-            recButton.setBackgroundColor(engine.isRecording() ? DANGER : 0xFF2A303C);
+            recButton.setBackground(roundBg(engine.isRecording() ? DANGER : CARD_HI, 10));
         }
     }
 
@@ -519,8 +562,11 @@ public class MainActivity extends Activity {
         String s = prefs.getString("clips", "");
         if (s == null || s.isEmpty()) return out;
         for (String line : s.split("\n")) {
-            int i = line.indexOf('|');
-            if (i > 0) out.add(new String[]{line.substring(0, i), line.substring(i + 1)});
+            String[] parts = line.split("\\|", -1);
+            if (parts.length >= 2) {
+                String alias = parts.length >= 3 ? parts[2] : "";
+                out.add(new String[]{parts[0], parts[1], alias});
+            }
         }
         return out;
     }
@@ -528,10 +574,17 @@ public class MainActivity extends Activity {
     private void saveClips(List<String[]> clips) {
         StringBuilder sb = new StringBuilder();
         for (String[] c : clips) {
+            String alias = c.length >= 3 && c[2] != null ? c[2] : "";
+            alias = alias.replace('|', ' ').replace('\n', ' ');
             if (sb.length() > 0) sb.append('\n');
-            sb.append(c[0]).append('|').append(c[1]);
+            sb.append(c[0]).append('|').append(c[1]).append('|').append(alias);
         }
         prefs.edit().putString("clips", sb.toString()).apply();
+    }
+
+    private static String clipTitle(String[] c) {
+        String alias = c.length >= 3 && c[2] != null ? c[2].trim() : "";
+        return alias.isEmpty() ? c[1] : alias;
     }
 
     private View buildClipsTab() {
@@ -542,7 +595,7 @@ public class MainActivity extends Activity {
         sv.addView(col, new ScrollView.LayoutParams(MATCH, WRAP));
 
         col.addView(section("SAVED CLIPS"));
-        col.addView(text("Stored in Music/VoiceChanger", MUTED, 12, 0));
+        col.addView(text("Stored in Music/VoiceChanger — rename sets an alias only (filename unchanged)", MUTED, 12, 0));
         List<String[]> clips = loadClips();
         if (clips.isEmpty()) {
             TextView empty = text("No clips yet — record one on the Live tab.", MUTED, 14, 0);
@@ -551,24 +604,30 @@ public class MainActivity extends Activity {
         }
         for (final String[] c : clips) {
             final Uri uri = Uri.parse(c[0]);
-            String name = c[1];
+            String title = clipTitle(c);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
-            row.setBackgroundColor(CARD);
+            row.setBackground(roundBg(CARD, 12));
             row.setPadding(dp(10), dp(8), dp(10), dp(8));
 
-            row.addView(text(name, TXT, 14, Typeface.BOLD));
+            row.addView(text(title, TXT, 14, Typeface.BOLD));
+            if (c.length >= 3 && c[2] != null && !c[2].trim().isEmpty()) {
+                row.addView(text(c[1], MUTED, 11, 0));
+            }
 
             LinearLayout btns = new LinearLayout(this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
             boolean playing = player != null && player.isPlaying() && uri.equals(playingUri);
-            Button play = smallButton(playing ? "Stop" : "Play");
+            Button play = smallButton(playing ? "⏹" : "▶");
             play.setOnClickListener(v -> togglePlay(uri));
+            Button rename = smallButton("Rename");
+            rename.setOnClickListener(v -> renameClip(c[0]));
             Button share = smallButton("Share");
             share.setOnClickListener(v -> shareClip(uri));
             Button del = smallButton("Delete");
             del.setOnClickListener(v -> deleteClip(uri));
             btns.addView(play);
+            btns.addView(rename);
             btns.addView(share);
             btns.addView(del);
             row.addView(btns);
@@ -580,16 +639,73 @@ public class MainActivity extends Activity {
         return sv;
     }
 
+    private void renameClip(String uriStr) {
+        List<String[]> clips = loadClips();
+        String curAlias = "";
+        String fileName = "";
+        int idx = -1;
+        for (int i = 0; i < clips.size(); i++) {
+            if (clips.get(i)[0].equals(uriStr)) {
+                idx = i;
+                fileName = clips.get(i)[1];
+                curAlias = clips.get(i).length >= 3 ? clips.get(i)[2] : "";
+                break;
+            }
+        }
+        if (idx < 0) return;
+        final EditText input = new EditText(this);
+        input.setText(curAlias);
+        input.setHint(fileName);
+        input.setSingleLine(true);
+        int pad = dp(12);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, dp(4), pad, 0);
+        box.addView(input);
+        final int fi = idx;
+        new AlertDialog.Builder(this)
+                .setTitle("Rename clip (alias)")
+                .setView(box)
+                .setPositiveButton("Save", (d, w) -> {
+                    List<String[]> list = loadClips();
+                    if (fi < list.size()) {
+                        list.get(fi)[2] = input.getText().toString().trim();
+                        saveClips(list);
+                    }
+                    refreshTab();
+                })
+                .setNegativeButton("Cancel", null)
+                .setNeutralButton("Clear alias", (d, w) -> {
+                    List<String[]> list = loadClips();
+                    if (fi < list.size()) {
+                        list.get(fi)[2] = "";
+                        saveClips(list);
+                    }
+                    refreshTab();
+                })
+                .show();
+    }
+
     private void togglePlay(Uri uri) {
         if (player != null) {
             boolean same = uri.equals(playingUri);
             stopPlayback();
             if (same) {
-                showTab(1);
+                refreshTab();
                 return;
             }
         }
         try {
+            if (callActive() && prefs.getBoolean("call_speaker", true)) {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    try {
+                        prevSpeakerOn = am.isSpeakerphoneOn();
+                        speakerChanged = true;
+                        am.setSpeakerphoneOn(true);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             MediaPlayer p = new MediaPlayer();
             p.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -597,13 +713,13 @@ public class MainActivity extends Activity {
             p.setDataSource(this, uri);
             p.setOnCompletionListener(mp -> {
                 stopPlayback();
-                if (tab == 1) showTab(1);
+                refreshTab();
             });
             p.prepare();
             p.start();
             player = p;
             playingUri = uri;
-            showTab(1);
+            refreshTab();
         } catch (Throwable t) {
             toast("Playback failed: " + t.getMessage());
         }
@@ -620,6 +736,14 @@ public class MainActivity extends Activity {
             }
             try {
                 p.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (speakerChanged) {
+            speakerChanged = false;
+            try {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) am.setSpeakerphoneOn(prevSpeakerOn);
             } catch (Throwable ignored) {
             }
         }
@@ -649,7 +773,7 @@ public class MainActivity extends Activity {
         }
         saveClips(keep);
         if (uri.equals(playingUri)) stopPlayback();
-        showTab(1);
+        refreshTab();
     }
 
     // ---------------------------------------------------------------- Dialer tab
@@ -663,7 +787,7 @@ public class MainActivity extends Activity {
         e.setTextSize(14);
         e.setInputType(inputType);
         e.setSingleLine(true);
-        e.setBackgroundColor(CARD);
+        e.setBackground(roundBg(CARD, 10));
         e.setPadding(dp(10), dp(8), dp(10), dp(8));
         e.addTextChangedListener(new TextWatcher() {
             @Override
@@ -720,7 +844,7 @@ public class MainActivity extends Activity {
         dialEdit.setTextSize(20);
         dialEdit.setSingleLine(true);
         dialEdit.setInputType(InputType.TYPE_CLASS_TEXT);
-        dialEdit.setBackgroundColor(CARD);
+        dialEdit.setBackground(roundBg(CARD, 10));
         dialEdit.setPadding(dp(10), dp(10), dp(10), dp(10));
         dialEdit.addTextChangedListener(new TextWatcher() {
             @Override
@@ -748,7 +872,7 @@ public class MainActivity extends Activity {
         grid.setColumnCount(3);
         String[] keys = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
         for (final String k : keys) {
-            Button b = button(k, 0xFF232A36);
+            Button b = button(k, CARD_HI);
             b.setTextSize(22);
             b.setOnClickListener(v -> {
                 if (dial.length() < 40) {
@@ -768,10 +892,9 @@ public class MainActivity extends Activity {
         }
         col.addView(grid, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // row: Del / Clear / Stop redial
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button delBtn = button("Del", 0xFF232A36);
+        Button delBtn = button("Del", CARD_HI);
         delBtn.setOnClickListener(v -> {
             if (!dial.isEmpty()) {
                 dial = dial.substring(0, dial.length() - 1);
@@ -781,12 +904,12 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        Button clearBtn = button("Clear", 0xFF232A36);
+        Button clearBtn = button("Clear", CARD_HI);
         clearBtn.setOnClickListener(v -> {
             dial = "";
             if (dialEdit != null) dialEdit.setText("");
         });
-        Button stopRedialBtn = button("Stop redial", 0xFF232A36);
+        Button stopRedialBtn = button("Stop redial", CARD_HI);
         stopRedialBtn.setOnClickListener(v -> {
             cancelAutoRedial();
             toast("Auto redial stopped");
@@ -802,7 +925,6 @@ public class MainActivity extends Activity {
         actions.addView(stopRedialBtn, a3);
         col.addView(actions);
 
-        // row: Call / Redial
         LinearLayout callRow = new LinearLayout(this);
         callRow.setOrientation(LinearLayout.HORIZONTAL);
         callButton = button("Call", GREEN);
@@ -815,7 +937,7 @@ public class MainActivity extends Activity {
             }
             startDialWithAutoRedial();
         });
-        Button redialBtn = button("Redial", 0xFF232A36);
+        Button redialBtn = button("Redial", CARD_HI);
         redialBtn.setOnClickListener(v -> redial());
         LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(0, dp(52), 1.5f);
         c1.setMargins(dp(3), dp(8), dp(3), 0);
@@ -828,8 +950,8 @@ public class MainActivity extends Activity {
         dialerStatus = text("", MUTED, 12, 0);
         dialerStatus.setPadding(0, dp(8), 0, 0);
         col.addView(dialerStatus);
+        if (callActive()) dialerStatus.setText("Call active — ▶ soundboard ready");
 
-        // Auto redial
         col.addView(section("AUTO REDIAL"));
         CheckBox autoRedial = new CheckBox(this);
         autoRedial.setText("Auto redial (enable)");
@@ -885,12 +1007,57 @@ public class MainActivity extends Activity {
         sipStatus.setPadding(0, dp(6), 0, 0);
         col.addView(sipStatus);
 
+        // Soundboard
+        col.addView(section("SOUNDBOARD — PLAY SAVED CLIPS"));
+        TextView sbHint = text("▶ sends the clip into an active SIP call; otherwise it plays over the phone (speakerphone is enabled automatically during a call).", MUTED, 12, 0);
+        col.addView(sbHint);
+        List<String[]> clips = loadClips();
+        if (clips.isEmpty()) {
+            TextView empty = text("No saved clips yet — record one on the Live tab.", MUTED, 13, 0);
+            empty.setPadding(0, dp(10), 0, 0);
+            col.addView(empty);
+        }
+        for (final String[] c : clips) {
+            final Uri uri = Uri.parse(c[0]);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(roundBg(CARD, 12));
+            row.setPadding(dp(10), dp(6), dp(6), dp(6));
+            boolean playing = player != null && player.isPlaying() && uri.equals(playingUri);
+            TextView name = text(clipTitle(c), TXT, 14, Typeface.BOLD);
+            row.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1f));
+            Button play = button((playing || sip.inCall()) ? "▶" : "▶", GREEN);
+            play.setTextSize(18);
+            play.setOnClickListener(v -> toggleBoardPlay(c));
+            LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(56), dp(42));
+            pp.setMargins(dp(6), 0, 0, 0);
+            row.addView(play, pp);
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            rp.setMargins(0, dp(6), 0, 0);
+            col.addView(row, rp);
+        }
+
         TextView note = text("WhatsApp and Telegram expose no public API to start a voice call, so those options open the chat for the number/username (tap the call button there). SIM calls use the normal phone audio; SIP calls send the changed voice through the voice changer. Android blocks apps from altering cellular call audio without root.", MUTED, 12, 0);
         note.setPadding(0, dp(14), 0, 0);
         col.addView(note);
 
         updateRedialStatus();
         return sv;
+    }
+
+    private void toggleBoardPlay(String[] clip) {
+        Uri uri = Uri.parse(clip[0]);
+        if (sip.inCall()) {
+            boolean ok = sip.playClip(uri);
+            if (ok) {
+                toast("Sending " + clipTitle(clip) + " into SIP call");
+            } else {
+                toast("No active SIP call");
+            }
+            return;
+        }
+        togglePlay(uri);
     }
 
     private void updateRedialStatus() {
@@ -993,7 +1160,7 @@ public class MainActivity extends Activity {
             return;
         }
         startDialWithAutoRedial();
-        if (tab == 2) showTab(2);
+        refreshTab();
     }
 
     private void startAutoRedial() {
@@ -1126,6 +1293,10 @@ public class MainActivity extends Activity {
         sip.makeCall(target);
     }
 
+    private boolean callActive() {
+        return callState == TelephonyManager.CALL_STATE_OFFHOOK;
+    }
+
     private static String digitsOnly(String s) {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder();
@@ -1133,10 +1304,188 @@ public class MainActivity extends Activity {
             char c = s.charAt(i);
             if (c >= '0' && c <= '9') sb.append(c);
         }
-        // drop a leading 0 the way international links expect country codes instead
         String d = sb.toString();
         while (d.startsWith("0")) d = d.substring(1);
         return d;
+    }
+
+    // ---------------------------------------------------------------- Settings tab
+
+    private View buildSettingsTab() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(14), dp(4), dp(14), dp(24));
+        sv.addView(col, new ScrollView.LayoutParams(MATCH, WRAP));
+
+        col.addView(section("VOICE CHANGER"));
+        CheckBox vcOn = new CheckBox(this);
+        vcOn.setText("Voice changer ON");
+        vcOn.setTextColor(TXT);
+        vcOn.setTextSize(14);
+        vcOn.setChecked(prefs.getBoolean("vc_on", true));
+        vcOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("vc_on", isChecked).apply();
+            applyDspConfig();
+        });
+        col.addView(vcOn);
+
+        CheckBox monitor = new CheckBox(this);
+        monitor.setText("Monitor changed voice to speaker");
+        monitor.setTextColor(TXT);
+        monitor.setTextSize(14);
+        monitor.setChecked(prefs.getBoolean("monitor", true));
+        monitor.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("monitor", isChecked).apply();
+            engine.setMonitor(isChecked);
+        });
+        col.addView(monitor);
+
+        col.addView(text("Voice, effect, strength, output and audio source are on the Live tab.", MUTED, 12, 0));
+
+        col.addView(section("CALLS & INCOMING CALLS"));
+        CheckBox callSpeaker = new CheckBox(this);
+        callSpeaker.setText("Speakerphone for soundboard clips during calls");
+        callSpeaker.setTextColor(TXT);
+        callSpeaker.setTextSize(14);
+        callSpeaker.setChecked(prefs.getBoolean("call_speaker", true));
+        callSpeaker.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("call_speaker", isChecked).apply());
+        col.addView(callSpeaker);
+
+        CheckBox incSoundboard = new CheckBox(this);
+        incSoundboard.setText("Soundboard usable on incoming calls");
+        incSoundboard.setTextColor(TXT);
+        incSoundboard.setTextSize(14);
+        incSoundboard.setChecked(prefs.getBoolean("inc_soundboard", true));
+        incSoundboard.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("inc_soundboard", isChecked).apply());
+        col.addView(incSoundboard);
+
+        boolean psGranted = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
+        if (psGranted) {
+            registerCallListener();
+            col.addView(text("Call detection: ON" + (callActive() ? " — call active" : ""), MUTED, 12, 0));
+        } else {
+            Button enable = button("Enable call detection (phone state)", ACCENT);
+            enable.setOnClickListener(v -> requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, REQ_PHONE_STATE));
+            col.addView(enable, new LinearLayout.LayoutParams(MATCH, dp(46)));
+            col.addView(text("Needed to detect incoming/active calls for the soundboard.", MUTED, 12, 0));
+        }
+
+        col.addView(section("AUTO REDIAL"));
+        CheckBox autoRedial = new CheckBox(this);
+        autoRedial.setText("Auto redial (enable)");
+        autoRedial.setTextColor(TXT);
+        autoRedial.setTextSize(14);
+        autoRedial.setChecked(prefs.getBoolean("auto_redial", false));
+        autoRedial.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("auto_redial", isChecked).apply();
+            if (!isChecked) cancelAutoRedial();
+        });
+        col.addView(autoRedial);
+        LinearLayout redialSettings = new LinearLayout(this);
+        redialSettings.setOrientation(LinearLayout.HORIZONTAL);
+        EditText intervalEdit = editField("redial_interval", "15", "Interval (s)", InputType.TYPE_CLASS_NUMBER);
+        EditText maxEdit = editField("redial_max", "5", "Max tries", InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        r1.setMargins(0, 0, dp(6), 0);
+        redialSettings.addView(intervalEdit, r1);
+        redialSettings.addView(maxEdit, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        col.addView(redialSettings, new LinearLayout.LayoutParams(MATCH, WRAP));
+        CheckBox autoDialPick = new CheckBox(this);
+        autoDialPick.setText("Auto dial after picking a contact");
+        autoDialPick.setTextColor(TXT);
+        autoDialPick.setTextSize(14);
+        autoDialPick.setChecked(prefs.getBoolean("auto_dial_pick", false));
+        autoDialPick.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("auto_dial_pick", isChecked).apply());
+        col.addView(autoDialPick);
+
+        col.addView(section("SIP VOIP SETUP"));
+        EditText sipUser = editField("sip_user", "", "SIP username", InputType.TYPE_CLASS_TEXT);
+        EditText sipPass = editField("sip_pass", "", "SIP password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText sipServer = editField("sip_domain", "", "Server (sip.example.com)", InputType.TYPE_CLASS_TEXT);
+        EditText sipPort = editField("sip_port", "5060", "Port", InputType.TYPE_CLASS_NUMBER);
+        Button sipSave = button("Save & Register", ACCENT);
+        sipSave.setOnClickListener(v -> {
+            saveSipPrefs(sipUser, sipPass, sipServer, sipPort);
+            configureSipFromPrefs();
+            sip.register();
+        });
+        col.addView(sipUser, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipPass, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipServer, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipPort, new LinearLayout.LayoutParams(MATCH, WRAP));
+        col.addView(sipSave, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        sipStatus = text(sip.isRegistered() ? "SIP registered" : "SIP not registered", MUTED, 12, 0);
+        sipStatus.setPadding(0, dp(6), 0, 0);
+        col.addView(sipStatus);
+
+        col.addView(section("ABOUT"));
+        col.addView(text("Voice Changer 1.2 — Super Matrix voice DSP (33 voices, Anonymous default).", MUTED, 12, 0));
+
+        return sv;
+    }
+
+    // ---------------------------------------------------------------- telephony
+
+    private final class CallCallback31 extends TelephonyCallback implements TelephonyCallback.CallStateListener {
+        @Override
+        public void onCallStateChanged(int state) {
+            handleCallState(state);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void registerCallListener() {
+        if (callListenerOn || telephony == null) return;
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                CallCallback31 cb = new CallCallback31();
+                telephony.registerTelephonyCallback(getMainExecutor(), cb);
+                callCallback = cb;
+            } else {
+                PhoneStateListener l = new PhoneStateListener() {
+                    @Override
+                    public void onCallStateChanged(int state, String phoneNumber) {
+                        handleCallState(state);
+                    }
+                };
+                telephony.listen(l, PhoneStateListener.LISTEN_CALL_STATE);
+                callCallback = l;
+            }
+            callListenerOn = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void unregisterCallListener() {
+        if (!callListenerOn || telephony == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 31 && callCallback instanceof TelephonyCallback) {
+                telephony.unregisterTelephonyCallback((TelephonyCallback) callCallback);
+            } else if (callCallback instanceof PhoneStateListener) {
+                telephony.listen((PhoneStateListener) callCallback, PhoneStateListener.LISTEN_NONE);
+            }
+        } catch (Throwable ignored) {
+        }
+        callCallback = null;
+        callListenerOn = false;
+    }
+
+    private void handleCallState(int state) {
+        callState = state;
+        final String s;
+        if (state == TelephonyManager.CALL_STATE_RINGING) {
+            s = "Incoming call — soundboard ready";
+        } else if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
+            s = "Call active — ▶ soundboard ready";
+        } else {
+            s = "";
+        }
+        mainHandler.post(() -> {
+            if (dialerStatus != null && !s.isEmpty()) dialerStatus.setText(s);
+        });
     }
 
     // ---------------------------------------------------------------- permissions
@@ -1173,6 +1522,13 @@ public class MainActivity extends Activity {
                 }
             } else {
                 toast("Contacts permission is required");
+            }
+        } else if (requestCode == REQ_PHONE_STATE) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                registerCallListener();
+                refreshTab();
+            } else {
+                toast("Phone state permission is required for call detection");
             }
         }
     }

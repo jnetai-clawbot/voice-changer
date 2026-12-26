@@ -15,6 +15,11 @@ Features:
   auto-dial-after-contact-pick toggle
 - SIP VoIP setup (username/password/server/port, Register) and outbound SIP calls
   over RTP PCMU with the voice changer applied to the microphone
+- Soundboard on the Dialer tab: ▶ play buttons for saved clips; during SIP calls the clip is
+  injected into the RTP audio, during SIM calls it plays over speakerphone
+- Clip aliases: Rename changes the display name only (filename stays the same)
+- Settings screen (gear + Settings tab) incl. call detection, incoming-call soundboard and
+  speakerphone options
 
 Note: WhatsApp/Telegram expose no public API to start a voice call directly;
 those channels open the chat for the number/username.

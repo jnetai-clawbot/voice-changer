@@ -6,10 +6,13 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -40,6 +43,7 @@ final class SipClient {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
+    private final Context context;
 
     private String user = "";
     private String pass = "";
@@ -74,8 +78,13 @@ final class SipClient {
     private int ssrc = new Random().nextInt() & 0x7fffffff;
     private AudioRecord audioRec;
     private AudioTrack audioTrack;
+    private final Object clipLock = new Object();
+    private short[] clipPcm;
+    private int clipPos;
+    private volatile boolean clipActive;
 
     SipClient(Context ctx, Listener l) {
+        this.context = ctx.getApplicationContext();
         this.listener = l;
     }
 
@@ -217,6 +226,11 @@ final class SipClient {
         }
         rtpSock = null;
         rtpRemote = null;
+        synchronized (clipLock) {
+            clipActive = false;
+            clipPcm = null;
+            clipPos = 0;
+        }
         postCallState(state);
     }
 
@@ -615,6 +629,88 @@ final class SipClient {
         main.post(() -> listener.onCallState(s));
     }
 
+    /** Sends a saved WAV clip into the active SIP call (replaces mic for its duration). */
+    boolean playClip(Uri uri) {
+        if (!inCall) return false;
+        new Thread(() -> {
+            try {
+                InputStream in = context.getContentResolver().openInputStream(uri);
+                if (in == null) throw new IOException("cannot open clip");
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] b = new byte[8192];
+                int r;
+                while ((r = in.read(b)) > 0) bos.write(b, 0, r);
+                in.close();
+                short[] pcm = wavToPcm16k(bos.toByteArray());
+                if (pcm == null || pcm.length == 0) {
+                    status("Clip format not supported");
+                    return;
+                }
+                synchronized (clipLock) {
+                    clipPcm = pcm;
+                    clipPos = 0;
+                    clipActive = true;
+                }
+                status("Sending clip into call");
+            } catch (Throwable t) {
+                status("Clip send failed: " + t.getMessage());
+            }
+        }, "sip-clip").start();
+        return true;
+    }
+
+    /** Parses a mono/stereo PCM16 WAV into 16 kHz mono samples. */
+    private static short[] wavToPcm16k(byte[] wav) {
+        if (wav.length < 44 || wav[0] != 'R' || wav[1] != 'I' || wav[2] != 'F' || wav[3] != 'F'
+                || wav[8] != 'W' || wav[9] != 'A' || wav[10] != 'V' || wav[11] != 'E') {
+            return null;
+        }
+        int pos = 12;
+        int fmt = 1, channels = 1, rate = 16000, bits = 16;
+        int dataOff = -1;
+        int dataLen = 0;
+        while (pos + 8 <= wav.length) {
+            String id = new String(wav, pos, 4);
+            int size = (wav[pos + 4] & 0xff) | ((wav[pos + 5] & 0xff) << 8) | ((wav[pos + 6] & 0xff) << 16) | ((wav[pos + 7] & 0xff) << 24);
+            pos += 8;
+            if (id.equals("fmt ") && pos + 16 <= wav.length) {
+                fmt = (wav[pos] & 0xff) | ((wav[pos + 1] & 0xff) << 8);
+                channels = (wav[pos + 2] & 0xff) | ((wav[pos + 3] & 0xff) << 8);
+                rate = (wav[pos + 4] & 0xff) | ((wav[pos + 5] & 0xff) << 8) | ((wav[pos + 6] & 0xff) << 16) | ((wav[pos + 7] & 0xff) << 24);
+                bits = (wav[pos + 14] & 0xff) | ((wav[pos + 15] & 0xff) << 8);
+            } else if (id.equals("data")) {
+                dataOff = pos;
+                dataLen = size;
+                break;
+            }
+            pos += size + (size & 1);
+        }
+        if (dataOff < 0 || fmt != 1 || bits != 16 || channels < 1) return null;
+        if (dataOff + dataLen > wav.length || dataLen <= 0) dataLen = wav.length - dataOff;
+        int frames = dataLen / (2 * channels);
+        if (frames <= 0) return null;
+        short[] mono = new short[frames];
+        for (int i = 0; i < frames; i++) {
+            int off = dataOff + i * 2 * channels;
+            mono[i] = (short) ((wav[off] & 0xff) | (wav[off + 1] << 8));
+        }
+        if (rate == 16000) return mono;
+        int outLen = (int) Math.round(frames * (16000.0 / rate));
+        short[] out = new short[Math.max(1, outLen)];
+        for (int i = 0; i < out.length; i++) {
+            double src = i * (double) rate / 16000.0;
+            int i0 = (int) Math.floor(src);
+            int i1 = Math.min(frames - 1, i0 + 1);
+            double f = src - i0;
+            if (i0 >= frames) {
+                out[i] = 0;
+            } else {
+                out[i] = (short) Math.round(mono[i0] * (1.0 - f) + mono[i1] * f);
+            }
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------ RTP audio
 
     private void startCallAudio() {
@@ -678,7 +774,17 @@ final class SipClient {
                 int n = audioRec.read(buf, 0, buf.length);
                 if (n <= 0) continue;
                 short[] in = n == buf.length ? buf : Arrays.copyOf(buf, n);
-                short[] out = VoiceDsp.process(in, MIC_RATE);
+                short[] clipChunk = null;
+                synchronized (clipLock) {
+                    if (clipActive && clipPcm != null && clipPos < clipPcm.length) {
+                        clipChunk = new short[n];
+                        int copy = Math.min(n, clipPcm.length - clipPos);
+                        System.arraycopy(clipPcm, clipPos, clipChunk, 0, copy);
+                        clipPos += copy;
+                        if (clipPos >= clipPcm.length) clipActive = false;
+                    }
+                }
+                short[] out = clipChunk != null ? clipChunk : VoiceDsp.process(in, MIC_RATE);
                 int m = n / 2;
                 byte[] payload = new byte[m];
                 for (int i = 0; i < m; i++) {
