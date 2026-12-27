@@ -82,6 +82,11 @@ final class SipClient {
     private short[] clipPcm;
     private int clipPos;
     private volatile boolean clipActive;
+    private final VoiceSessionDsp txDsp = new VoiceSessionDsp();
+
+    void setVoice(int mode, int effect, int strength, int output, int amount) {
+        txDsp.configure(mode, effect, strength, output, amount);
+    }
 
     SipClient(Context ctx, Listener l) {
         this.context = ctx.getApplicationContext();
@@ -784,7 +789,7 @@ final class SipClient {
                         if (clipPos >= clipPcm.length) clipActive = false;
                     }
                 }
-                short[] out = clipChunk != null ? clipChunk : VoiceDsp.process(in, MIC_RATE);
+                short[] out = clipChunk != null ? clipChunk : txDsp.process(in, 0, n);
                 int m = n / 2;
                 byte[] payload = new byte[m];
                 for (int i = 0; i < m; i++) {

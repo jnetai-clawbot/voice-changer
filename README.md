@@ -20,7 +20,10 @@ Features:
 - Clip aliases: Rename changes the display name only (filename stays the same)
 - Settings screen (gear + Settings tab) incl. call detection, incoming-call soundboard and
   speakerphone options
-- About section: Made by J-Net 2026 / jnetai.com, plus Check for updates (GitHub release API)
+- About section: Made by J-Net 2026 / jnetai.com, Share link + Check for updates (GitHub release API)
+- Clips: recorded raw then processed in one pass using the same ResearchVoiceSession path as the
+  Zello preview (20 ms blocks) with the selected voice — saved WAVs carry the chosen effect; live
+  monitor and SIP transmit use the same session-based DSP
 - minSdk 23 (Android 6+) with API 29+ features (playback capture / scoped storage) isolated
   behind runtime guards; signed with v1+v2+v3 schemes
 

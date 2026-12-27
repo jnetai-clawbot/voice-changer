@@ -78,7 +78,7 @@ public class MainActivity extends Activity {
     static final int REQ_CONTACT_PICK = 1006;
     static final int REQ_PHONE_STATE = 1007;
     static final int REQ_STORAGE = 1008;
-    static final String VERSION_NAME = "1.3";
+    static final String VERSION_NAME = "1.4";
 
     static final int BG = 0xFF0F1115;
     static final int CARD = 0xFF1B1F27;
@@ -356,7 +356,9 @@ public class MainActivity extends Activity {
         int strength = prefs.getInt("strength", 100);
         int output = prefs.getInt("output", 100);
         int amount = prefs.getInt("amount", 40);
-        VoiceDsp.configure(on ? VOICE_IDS[vi] : 0, effect, strength, output, amount);
+        int mode = on ? VOICE_IDS[vi] : 0;
+        if (engine != null) engine.setVoice(mode, effect, strength, output, amount);
+        if (sip != null) sip.setVoice(mode, effect, strength, output, amount);
     }
 
     // ---------------------------------------------------------------- Live tab
@@ -1448,6 +1450,11 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(MATCH, dp(44));
         sbp.setMargins(0, dp(6), 0, 0);
         col.addView(siteBtn, sbp);
+        Button shareLinkBtn = button("Share link", CARD_HI);
+        shareLinkBtn.setOnClickListener(v -> shareAppLink());
+        LinearLayout.LayoutParams shp = new LinearLayout.LayoutParams(MATCH, dp(44));
+        shp.setMargins(0, dp(6), 0, 0);
+        col.addView(shareLinkBtn, shp);
         Button updateBtn = button("Check for updates", ACCENT);
         updateBtn.setOnClickListener(v -> checkForUpdates());
         LinearLayout.LayoutParams ubp = new LinearLayout.LayoutParams(MATCH, dp(48));
@@ -1463,6 +1470,19 @@ public class MainActivity extends Activity {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Throwable t) {
             toast("No browser available");
+        }
+    }
+
+    private void shareAppLink() {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_SUBJECT, "Voice Changer by J-Net");
+            i.putExtra(Intent.EXTRA_TEXT,
+                    "Try Voice Changer by J-Net: https://github.com/jnetai-clawbot/voice-changer/releases/latest — jnetai.com");
+            startActivity(Intent.createChooser(i, "Share app link"));
+        } catch (Throwable t) {
+            toast("Share failed");
         }
     }
 

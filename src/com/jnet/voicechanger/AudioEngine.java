@@ -55,6 +55,21 @@ final class AudioEngine {
     private RandomAccessFile clipRaf;
     private File clipTmp;
     private long clipBytes;
+    private final VoiceSessionDsp liveDsp = new VoiceSessionDsp();
+    private volatile int voiceMode = 0;
+    private volatile int voiceEffect = 0;
+    private volatile int voiceStrength = 100;
+    private volatile int voiceOutput = 100;
+    private volatile int voiceAmount = 40;
+
+    void setVoice(int mode, int effect, int strength, int output, int amount) {
+        voiceMode = mode;
+        voiceEffect = effect;
+        voiceStrength = strength;
+        voiceOutput = output;
+        voiceAmount = amount;
+        liveDsp.configure(mode, effect, strength, output, amount);
+    }
 
     AudioEngine(Context ctx, Callback cb) {
         this.context = ctx.getApplicationContext();
@@ -148,7 +163,10 @@ final class AudioEngine {
                 int n = record.read(buf, 0, buf.length);
                 if (!running) break;
                 if (n <= 0) continue;
-                short[] out = VoiceDsp.process(buf, RATE);
+                // Recording stores the raw microphone audio; the chosen voice is
+                // applied in one pass when the clip is finished (Zello preview path).
+                if (recording) writeClip(buf, n);
+                short[] out = liveDsp.process(buf, 0, n);
                 AudioTrack tr = track;
                 if (monitor && tr != null) {
                     try {
@@ -156,7 +174,6 @@ final class AudioEngine {
                     } catch (Throwable ignored) {
                     }
                 }
-                if (recording) writeClip(out, n);
             }
         } catch (Throwable t) {
             if (running) postError("Audio loop stopped: " + t);
@@ -198,7 +215,7 @@ final class AudioEngine {
             clipRaf = null;
             clipTmp = null;
         }
-        if (tmp != null) saveToMediaStore(tmp);
+        if (tmp != null) finalizeAndSaveClip(tmp);
         postStatus("Live");
     }
 
@@ -242,6 +259,72 @@ final class AudioEngine {
     private static void finalizeWav(RandomAccessFile raf, long dataLen) throws IOException {
         raf.seek(0);
         raf.write(wavHeader(RATE, dataLen));
+    }
+
+    /** Reads the raw temp clip, applies the selected voice in 20 ms blocks (Zello preview path), saves WAV. */
+    private void finalizeAndSaveClip(File rawTmp) {
+        try {
+            long dataLen = rawTmp.length() - 44;
+            if (dataLen < 2) {
+                rawTmp.delete();
+                postError("Clip too short");
+                return;
+            }
+            if (dataLen > 4L * 1024 * 1024) dataLen = 4L * 1024 * 1024; // cap at 4 MB
+            dataLen &= ~1L;
+            int frames = (int) (dataLen / 2);
+            short[] pcm = new short[frames];
+            try (RandomAccessFile raf = new RandomAccessFile(rawTmp, "r")) {
+                raf.seek(44);
+                byte[] b = new byte[8192];
+                long left = dataLen;
+                int idx = 0;
+                while (left > 0) {
+                    int r = raf.read(b, 0, (int) Math.min(b.length, left));
+                    if (r <= 0) break;
+                    left -= r;
+                    for (int i = 0; i + 1 < r && idx < frames; i += 2) {
+                        pcm[idx++] = (short) ((b[i] & 0xff) | (b[i + 1] << 8));
+                    }
+                }
+            }
+            int mode = voiceMode;
+            if (mode > 0 && frames > 0) {
+                VoiceSessionDsp dsp = new VoiceSessionDsp();
+                dsp.configure(mode, voiceEffect, voiceStrength, voiceOutput, voiceAmount);
+                int off = 0;
+                while (off < frames) {
+                    int len = Math.min(320, frames - off);
+                    dsp.process(pcm, off, len);
+                    off += len;
+                }
+                dsp.close();
+            }
+            File outTmp = new File(context.getCacheDir(), "voice_clip_out.wav");
+            try (RandomAccessFile out = new RandomAccessFile(outTmp, "rw")) {
+                out.setLength(0);
+                out.write(wavHeader(RATE, frames * 2L));
+                byte[] b = new byte[8192];
+                int bi = 0;
+                for (int i = 0; i < frames; i++) {
+                    int v = pcm[i];
+                    b[bi++] = (byte) (v & 0xff);
+                    b[bi++] = (byte) ((v >> 8) & 0xff);
+                    if (bi == b.length) {
+                        out.write(b, 0, bi);
+                        bi = 0;
+                    }
+                }
+                if (bi > 0) out.write(b, 0, bi);
+            }
+            saveToMediaStore(outTmp);
+            postStatus("Clip saved");
+        } catch (Throwable t) {
+            postError("Clip processing failed: " + t.getMessage());
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            rawTmp.delete();
+        }
     }
 
     private void saveToMediaStore(File tmp) {
@@ -345,7 +428,7 @@ final class AudioEngine {
                 clipRaf = null;
                 clipTmp = null;
             }
-            if (tmp != null) saveToMediaStore(tmp);
+            if (tmp != null) finalizeAndSaveClip(tmp);
         }
         try {
             if (record != null) record.stop();
