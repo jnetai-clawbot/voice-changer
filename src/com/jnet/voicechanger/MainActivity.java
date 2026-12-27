@@ -45,6 +45,13 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -70,6 +77,8 @@ public class MainActivity extends Activity {
     static final int REQ_SIM_CALL = 1005;
     static final int REQ_CONTACT_PICK = 1006;
     static final int REQ_PHONE_STATE = 1007;
+    static final int REQ_STORAGE = 1008;
+    static final String VERSION_NAME = "1.3";
 
     static final int BG = 0xFF0F1115;
     static final int CARD = 0xFF1B1F27;
@@ -256,7 +265,7 @@ public class MainActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextColor(color);
-        t.setTextSize(sp);
+        t.setTextSize(sp + 1f);
         if (style != 0) t.setTypeface(null, style);
         return t;
     }
@@ -271,7 +280,7 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setTextColor(0xFFFFFFFF);
-        b.setTextSize(15);
+        b.setTextSize(16);
         b.setAllCaps(false);
         b.setBackground(roundBg(color, 10));
         b.setPadding(dp(12), 0, dp(12), 0);
@@ -283,7 +292,7 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setTextColor(TXT);
-        b.setTextSize(12);
+        b.setTextSize(13);
         b.setAllCaps(false);
         b.setBackground(roundBg(CARD_HI, 8));
         b.setPadding(dp(8), 0, dp(8), 0);
@@ -362,7 +371,7 @@ public class MainActivity extends Activity {
         CheckBox vcOn = new CheckBox(this);
         vcOn.setText("Voice changer ON");
         vcOn.setTextColor(TXT);
-        vcOn.setTextSize(15);
+        vcOn.setTextSize(16);
         vcOn.setChecked(prefs.getBoolean("vc_on", true));
         vcOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("vc_on", isChecked).apply();
@@ -416,7 +425,9 @@ public class MainActivity extends Activity {
 
         col.addView(section("AUDIO SOURCE"));
         Spinner sourceSpin = new Spinner(this);
-        String[] sources = {"Microphone", "Device audio (playback capture)"};
+        String[] sources = Build.VERSION.SDK_INT >= 29
+                ? new String[]{"Microphone", "Device audio (playback capture)"}
+                : new String[]{"Microphone"};
         ArrayAdapter<String> sAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, sources);
         sAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         sourceSpin.setAdapter(sAdapter);
@@ -436,7 +447,7 @@ public class MainActivity extends Activity {
         CheckBox monitorCheck = new CheckBox(this);
         monitorCheck.setText("Play changed voice to speaker");
         monitorCheck.setTextColor(TXT);
-        monitorCheck.setTextSize(14);
+        monitorCheck.setTextSize(15);
         monitorCheck.setChecked(prefs.getBoolean("monitor", true));
         monitorCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("monitor", isChecked).apply();
@@ -515,6 +526,10 @@ public class MainActivity extends Activity {
     }
 
     private void startFromUi() {
+        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+            return;
+        }
         int src = prefs.getInt("source", 0);
         if (src == AudioEngine.SOURCE_MIC) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -763,7 +778,12 @@ public class MainActivity extends Activity {
 
     private void deleteClip(Uri uri) {
         try {
-            getContentResolver().delete(uri, null, null);
+            if ("file".equals(uri.getScheme())) {
+                String path = uri.getPath();
+                if (path != null) new java.io.File(path).delete();
+            } else {
+                getContentResolver().delete(uri, null, null);
+            }
         } catch (Throwable ignored) {
         }
         List<String[]> clips = loadClips();
@@ -841,7 +861,7 @@ public class MainActivity extends Activity {
         dialEdit.setHint("Number or @telegram username");
         dialEdit.setTextColor(TXT);
         dialEdit.setHintTextColor(MUTED);
-        dialEdit.setTextSize(20);
+        dialEdit.setTextSize(22);
         dialEdit.setSingleLine(true);
         dialEdit.setInputType(InputType.TYPE_CLASS_TEXT);
         dialEdit.setBackground(roundBg(CARD, 10));
@@ -873,7 +893,7 @@ public class MainActivity extends Activity {
         String[] keys = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
         for (final String k : keys) {
             Button b = button(k, CARD_HI);
-            b.setTextSize(22);
+            b.setTextSize(24);
             b.setOnClickListener(v -> {
                 if (dial.length() < 40) {
                     dial += k;
@@ -956,7 +976,7 @@ public class MainActivity extends Activity {
         CheckBox autoRedial = new CheckBox(this);
         autoRedial.setText("Auto redial (enable)");
         autoRedial.setTextColor(TXT);
-        autoRedial.setTextSize(14);
+        autoRedial.setTextSize(15);
         autoRedial.setChecked(prefs.getBoolean("auto_redial", false));
         autoRedial.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("auto_redial", isChecked).apply();
@@ -981,7 +1001,7 @@ public class MainActivity extends Activity {
         CheckBox autoDialPick = new CheckBox(this);
         autoDialPick.setText("Auto dial after picking a contact");
         autoDialPick.setTextColor(TXT);
-        autoDialPick.setTextSize(14);
+        autoDialPick.setTextSize(15);
         autoDialPick.setChecked(prefs.getBoolean("auto_dial_pick", false));
         autoDialPick.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("auto_dial_pick", isChecked).apply());
         col.addView(autoDialPick);
@@ -1322,7 +1342,7 @@ public class MainActivity extends Activity {
         CheckBox vcOn = new CheckBox(this);
         vcOn.setText("Voice changer ON");
         vcOn.setTextColor(TXT);
-        vcOn.setTextSize(14);
+        vcOn.setTextSize(15);
         vcOn.setChecked(prefs.getBoolean("vc_on", true));
         vcOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("vc_on", isChecked).apply();
@@ -1333,7 +1353,7 @@ public class MainActivity extends Activity {
         CheckBox monitor = new CheckBox(this);
         monitor.setText("Monitor changed voice to speaker");
         monitor.setTextColor(TXT);
-        monitor.setTextSize(14);
+        monitor.setTextSize(15);
         monitor.setChecked(prefs.getBoolean("monitor", true));
         monitor.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("monitor", isChecked).apply();
@@ -1347,7 +1367,7 @@ public class MainActivity extends Activity {
         CheckBox callSpeaker = new CheckBox(this);
         callSpeaker.setText("Speakerphone for soundboard clips during calls");
         callSpeaker.setTextColor(TXT);
-        callSpeaker.setTextSize(14);
+        callSpeaker.setTextSize(15);
         callSpeaker.setChecked(prefs.getBoolean("call_speaker", true));
         callSpeaker.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("call_speaker", isChecked).apply());
         col.addView(callSpeaker);
@@ -1355,7 +1375,7 @@ public class MainActivity extends Activity {
         CheckBox incSoundboard = new CheckBox(this);
         incSoundboard.setText("Soundboard usable on incoming calls");
         incSoundboard.setTextColor(TXT);
-        incSoundboard.setTextSize(14);
+        incSoundboard.setTextSize(15);
         incSoundboard.setChecked(prefs.getBoolean("inc_soundboard", true));
         incSoundboard.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("inc_soundboard", isChecked).apply());
         col.addView(incSoundboard);
@@ -1375,7 +1395,7 @@ public class MainActivity extends Activity {
         CheckBox autoRedial = new CheckBox(this);
         autoRedial.setText("Auto redial (enable)");
         autoRedial.setTextColor(TXT);
-        autoRedial.setTextSize(14);
+        autoRedial.setTextSize(15);
         autoRedial.setChecked(prefs.getBoolean("auto_redial", false));
         autoRedial.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean("auto_redial", isChecked).apply();
@@ -1394,7 +1414,7 @@ public class MainActivity extends Activity {
         CheckBox autoDialPick = new CheckBox(this);
         autoDialPick.setText("Auto dial after picking a contact");
         autoDialPick.setTextColor(TXT);
-        autoDialPick.setTextSize(14);
+        autoDialPick.setTextSize(15);
         autoDialPick.setChecked(prefs.getBoolean("auto_dial_pick", false));
         autoDialPick.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean("auto_dial_pick", isChecked).apply());
         col.addView(autoDialPick);
@@ -1420,9 +1440,105 @@ public class MainActivity extends Activity {
         col.addView(sipStatus);
 
         col.addView(section("ABOUT"));
-        col.addView(text("Voice Changer 1.2 — Super Matrix voice DSP (33 voices, Anonymous default).", MUTED, 12, 0));
+        TextView about = text("Voice Changer v" + VERSION_NAME + "\nMade by J-Net 2026\njnetai.com", TXT, 13, 0);
+        about.setLineSpacing(dp(3), 1f);
+        col.addView(about);
+        Button siteBtn = button("Open jnetai.com", CARD_HI);
+        siteBtn.setOnClickListener(v -> openUrl("https://jnetai.com"));
+        LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(MATCH, dp(44));
+        sbp.setMargins(0, dp(6), 0, 0);
+        col.addView(siteBtn, sbp);
+        Button updateBtn = button("Check for updates", ACCENT);
+        updateBtn.setOnClickListener(v -> checkForUpdates());
+        LinearLayout.LayoutParams ubp = new LinearLayout.LayoutParams(MATCH, dp(48));
+        ubp.setMargins(0, dp(8), 0, 0);
+        col.addView(updateBtn, ubp);
+        col.addView(text("Current version " + VERSION_NAME + " (Voice DSP from Super Matrix, 33 voices, Anonymous default).", MUTED, 12, 0));
 
         return sv;
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            toast("No browser available");
+        }
+    }
+
+    private static int compareVersions(String a, String b) {
+        String[] pa = a.replaceFirst("^v", "").split("\\.");
+        String[] pb = b.replaceFirst("^v", "").split("\\.");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int x = 0, y = 0;
+            try {
+                x = i < pa.length ? Integer.parseInt(pa[i].replaceAll("[^0-9].*$", "")) : 0;
+            } catch (Throwable ignored) {
+            }
+            try {
+                y = i < pb.length ? Integer.parseInt(pb[i].replaceAll("[^0-9].*$", "")) : 0;
+            } catch (Throwable ignored) {
+            }
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private void checkForUpdates() {
+        toast("Checking for updates...");
+        new Thread(() -> {
+            String latest = null;
+            String url = "";
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        "https://api.github.com/repos/jnetai-clawbot/voice-changer/releases/latest").openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setRequestProperty("User-Agent", "VoiceChanger/" + VERSION_NAME);
+                if (c.getResponseCode() == 200) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                    r.close();
+                    JSONObject o = new JSONObject(sb.toString());
+                    latest = o.optString("tag_name", "");
+                    JSONArray assets = o.optJSONArray("assets");
+                    if (assets != null && assets.length() > 0) {
+                        url = assets.getJSONObject(0).optString("browser_download_url", "");
+                    }
+                    if (url.isEmpty()) url = o.optString("html_url", "");
+                }
+                c.disconnect();
+            } catch (Throwable ignored) {
+            }
+            final String fLatest = latest;
+            final String fUrl = url;
+            mainHandler.post(() -> {
+                if (fLatest == null || fLatest.isEmpty()) {
+                    toast("Update check failed — no connection");
+                    return;
+                }
+                if (compareVersions(fLatest, VERSION_NAME) > 0) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Update available")
+                            .setMessage("Version " + fLatest + " is available (you have v" + VERSION_NAME + ").")
+                            .setPositiveButton("Download", (d, w) -> {
+                                if (!fUrl.isEmpty()) openUrl(fUrl);
+                            })
+                            .setNegativeButton("Later", null)
+                            .show();
+                } else {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Up to date")
+                            .setMessage("You are on the latest version (v" + VERSION_NAME + ").")
+                            .setPositiveButton("OK", null)
+                            .show();
+                }
+            });
+        }, "update-check").start();
     }
 
     // ---------------------------------------------------------------- telephony
@@ -1522,6 +1638,12 @@ public class MainActivity extends Activity {
                 }
             } else {
                 toast("Contacts permission is required");
+            }
+        } else if (requestCode == REQ_STORAGE) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startFromUi();
+            } else {
+                toast("Storage permission is required to save clips on this Android version");
             }
         } else if (requestCode == REQ_PHONE_STATE) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {

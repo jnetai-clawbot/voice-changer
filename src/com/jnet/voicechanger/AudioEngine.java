@@ -9,14 +9,18 @@ import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.MediaScannerConnection;
 import android.media.projection.MediaProjection;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -24,6 +28,8 @@ import java.io.RandomAccessFile;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Captures mic or device audio, runs the Super Matrix voice DSP and monitors/saves the result. */
 final class AudioEngine {
@@ -82,22 +88,9 @@ final class AudioEngine {
             int bufBytes = Math.max(minBuf * 4, 8192);
             AudioRecord rec;
             if (source == SOURCE_CAPTURE) {
+                if (Build.VERSION.SDK_INT < 29) throw new IllegalStateException("Playback capture needs Android 10+");
                 if (proj == null) throw new IllegalStateException("Playback capture permission is not granted");
-                AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(proj)
-                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                        .build();
-                AudioFormat fmt = new AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                        .build();
-                rec = new AudioRecord.Builder()
-                        .setAudioFormat(fmt)
-                        .setBufferSizeInBytes(bufBytes)
-                        .setAudioPlaybackCaptureConfig(cfg)
-                        .build();
+                rec = PlaybackApi29.create(proj, RATE, bufBytes);
             } else {
                 rec = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufBytes);
@@ -254,7 +247,45 @@ final class AudioEngine {
     private void saveToMediaStore(File tmp) {
         String name = "voice_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".wav";
         try {
-            ContentResolver cr = context.getContentResolver();
+            Uri uri;
+            if (Build.VERSION.SDK_INT >= 29) {
+                uri = ScopedStore.save(context, tmp, name);
+            } else {
+                uri = legacySave(tmp, name);
+            }
+            main.post(() -> cb.onClipSaved(uri, name));
+        } catch (Throwable t) {
+            postError("Saving clip failed: " + t.getMessage());
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    private Uri legacySave(File tmp, String name) throws Exception {
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "VoiceChanger");
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        File outFile = new File(dir, name);
+        try (InputStream in = new FileInputStream(tmp); OutputStream os = new FileOutputStream(outFile)) {
+            byte[] b = new byte[16384];
+            int r;
+            while ((r = in.read(b)) > 0) os.write(b, 0, r);
+        }
+        final Uri[] res = {null};
+        final CountDownLatch latch = new CountDownLatch(1);
+        MediaScannerConnection.scanFile(context, new String[]{outFile.getAbsolutePath()},
+                new String[]{"audio/wav"}, (path, uri) -> {
+                    res[0] = uri;
+                    latch.countDown();
+                });
+        latch.await(3, TimeUnit.SECONDS);
+        return res[0] != null ? res[0] : Uri.fromFile(outFile);
+    }
+
+    /** API 29+ scoped-storage save via MediaStore (separate class for old-Android class loading safety). */
+    private static final class ScopedStore {
+        static Uri save(Context ctx, File tmp, String name) throws Exception {
+            ContentResolver cr = ctx.getContentResolver();
             ContentValues v = new ContentValues();
             v.put(MediaStore.Audio.Media.DISPLAY_NAME, name);
             v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav");
@@ -271,12 +302,28 @@ final class AudioEngine {
             ContentValues done = new ContentValues();
             done.put(MediaStore.Audio.Media.IS_PENDING, 0);
             cr.update(uri, done, null, null);
-            main.post(() -> cb.onClipSaved(uri, name));
-        } catch (Throwable t) {
-            postError("Saving clip failed: " + t.getMessage());
-        } finally {
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
+            return uri;
+        }
+    }
+
+    /** API 29+ playback capture (AudioPlaybackCaptureConfiguration). Kept out of main class for API < 29 safety. */
+    private static final class PlaybackApi29 {
+        static AudioRecord create(MediaProjection proj, int rate, int bufBytes) {
+            AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(proj)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build();
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build();
+            return new AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setAudioPlaybackCaptureConfig(cfg)
+                    .build();
         }
     }
 
